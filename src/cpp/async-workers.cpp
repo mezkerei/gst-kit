@@ -184,48 +184,15 @@ void PullSampleWorker::OnOK() {
   Napi::HandleScope scope(Env());
 
   if (sample) {
-    Napi::Env env = Env();
-    Napi::Object result = Napi::Object::New(env);
+    // Use original gst_sample_to_js for caps, flags, and fallback buffer
+    Napi::Object result = TypeConversion::gst_sample_to_js(Env(), sample);
 
-    // Use pre-copied buffer data (copied in Execute() to avoid race conditions)
-    if (has_buffer && !buffer_data.empty()) {
+    // Replace buffer with pre-copied version (copied in Execute() to avoid
+    // race with decoder buffer reuse)
+    if (!buffer_data.empty()) {
       Napi::Buffer<uint8_t> buffer =
-        Napi::Buffer<uint8_t>::Copy(env, buffer_data.data(), buffer_data.size());
+        Napi::Buffer<uint8_t>::Copy(Env(), buffer_data.data(), buffer_data.size());
       result.Set("buffer", buffer);
-      result.Set("flags", Napi::Number::New(env, buffer_flags));
-    }
-
-    // Extract caps from sample (caps are stable, no race condition concern)
-    GstCaps *caps = gst_sample_get_caps(sample);
-    if (caps) {
-      Napi::Object caps_obj = Napi::Object::New(env);
-      const GstStructure *structure = gst_caps_get_structure(caps, 0);
-      if (structure) {
-        const gchar *name = gst_structure_get_name(structure);
-        caps_obj.Set("name", Napi::String::New(env, name));
-
-        auto callback_data = std::make_pair(env, &caps_obj);
-        gst_structure_foreach(
-          structure,
-          [](GQuark field_id, const GValue *value, gpointer user_data) -> gboolean {
-            auto *data = static_cast<std::pair<Napi::Env, Napi::Object *> *>(user_data);
-            Napi::Env env = data->first;
-            Napi::Object *obj = data->second;
-
-            const char *field_name = g_quark_to_string(field_id);
-            try {
-              Napi::Value js_value = TypeConversion::gvalue_to_js(env, value);
-              obj->Set(field_name, js_value);
-            } catch (...) {
-              // Skip fields that can't be converted
-            }
-
-            return TRUE;
-          },
-          &callback_data
-        );
-      }
-      result.Set("caps", caps_obj);
     }
 
     deferred.Resolve(result);
