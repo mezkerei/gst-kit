@@ -246,14 +246,77 @@ static void new_sample_callback(GstAppSink *app_sink, gpointer user_data) {
   GstSample *sample = gst_app_sink_try_pull_sample(app_sink, 0); // Non-blocking
 
   if (sample) {
-    // Call the JavaScript callback with the sample
-    context->callback.NonBlockingCall([=](Napi::Env env, Napi::Function js_callback) {
-      Napi::Object sampleData = TypeConversion::gst_sample_to_js(env, sample);
-      js_callback.Call({sampleData});
+    // Copy buffer data immediately on the GStreamer streaming thread to avoid
+    // race conditions with decoder buffer reuse (especially for static video
+    // P-frames with skip macroblocks).
+    GstBuffer *buf = gst_sample_get_buffer(sample);
+    auto buffer_data = std::make_shared<std::vector<uint8_t>>();
+    uint32_t buffer_flags = 0;
+    bool has_buffer = false;
 
-      // Unref the sample when done
-      gst_sample_unref(sample);
-    });
+    if (buf) {
+      has_buffer = true;
+      buffer_flags = static_cast<uint32_t>(gst_buffer_get_flags(buf));
+
+      GstMapInfo map;
+      if (gst_buffer_map(buf, &map, GST_MAP_READ)) {
+        buffer_data->assign(map.data, map.data + map.size);
+        gst_buffer_unmap(buf, &map);
+      }
+    }
+
+    // Call the JavaScript callback with pre-copied data
+    context->callback.NonBlockingCall(
+      [=](Napi::Env env, Napi::Function js_callback) {
+        Napi::Object result = Napi::Object::New(env);
+
+        // Use pre-copied buffer data
+        if (has_buffer && !buffer_data->empty()) {
+          Napi::Buffer<uint8_t> buffer =
+            Napi::Buffer<uint8_t>::Copy(env, buffer_data->data(), buffer_data->size());
+          result.Set("buffer", buffer);
+          result.Set("flags", Napi::Number::New(env, buffer_flags));
+        }
+
+        // Extract caps (stable, no race concern)
+        GstCaps *caps = gst_sample_get_caps(sample);
+        if (caps) {
+          Napi::Object caps_obj = Napi::Object::New(env);
+          const GstStructure *structure = gst_caps_get_structure(caps, 0);
+          if (structure) {
+            const gchar *name = gst_structure_get_name(structure);
+            caps_obj.Set("name", Napi::String::New(env, name));
+
+            auto callback_data = std::make_pair(env, &caps_obj);
+            gst_structure_foreach(
+              structure,
+              [](GQuark field_id, const GValue *value, gpointer user_data) -> gboolean {
+                auto *data = static_cast<std::pair<Napi::Env, Napi::Object *> *>(user_data);
+                Napi::Env cb_env = data->first;
+                Napi::Object *obj = data->second;
+
+                const char *field_name = g_quark_to_string(field_id);
+                try {
+                  Napi::Value js_value = TypeConversion::gvalue_to_js(cb_env, value);
+                  obj->Set(field_name, js_value);
+                } catch (...) {
+                  // Skip fields that can't be converted
+                }
+
+                return TRUE;
+              },
+              &callback_data
+            );
+          }
+          result.Set("caps", caps_obj);
+        }
+
+        js_callback.Call({result});
+
+        // Unref the sample when done
+        gst_sample_unref(sample);
+      }
+    );
   }
 }
 

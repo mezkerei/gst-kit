@@ -4,6 +4,7 @@
 #include <gst/gst.h>
 #include <memory>
 #include <napi.h>
+#include <vector>
 
 // Forward declarations
 namespace TypeConversion {
@@ -51,6 +52,11 @@ private:
   guint64 timeout_ms;
   GstSample *sample;
   Napi::Promise::Deferred deferred;
+
+  // Buffer data copied eagerly in Execute() to avoid race with decoder
+  std::vector<uint8_t> buffer_data;
+  uint32_t buffer_flags = 0;
+  bool has_buffer = false;
 };
 
 // AsyncWorker for pipeline state changes with timeout
